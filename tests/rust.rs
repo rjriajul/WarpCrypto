@@ -158,7 +158,9 @@ fn pack_unpack_roundtrip() {
 #[test]
 fn in_place_matches_each_step_alone() {
     let ak = auth_key();
-    for blocks in (0..70).chain([300, 1000]) {
+    // Miri is slow and runs the software path, which has no special lengths
+    let sizes: Vec<usize> = if cfg!(miri) { vec![0, 1, 2, 5] } else { (0..70).chain([300, 1000]).collect() };
+    for blocks in sizes {
         for (outgoing, x) in [(true, 0), (false, 8)] {
             let plain: Vec<u8> = (0..16 * blocks).map(|i| (i * 31 + blocks) as u8).collect();
             let digest = Sha256::new().chain_update(&ak[88 + x..120 + x]).chain_update(&plain).finalize();
