@@ -14,6 +14,26 @@ use std::mem::ManuallyDrop;
 use std::ops::Deref;
 use std::sync::atomic::{Ordering, compiler_fence};
 
+#[cfg(all(target_arch = "x86_64", not(aes_backend = "soft")))]
+mod x86;
+
+/// Other CPUs: always the `aes` and `sha2` crates.
+#[cfg(not(all(target_arch = "x86_64", not(aes_backend = "soft"))))]
+mod x86 {
+    pub(crate) fn ige256<const DECRYPT: bool>(_: &mut [u8], _: &[u8; 32], _: &[u8; 32]) -> bool {
+        false
+    }
+    pub(crate) fn sha256(_: &[u8; 32], _: &[u8]) -> Option<[u8; 32]> {
+        None
+    }
+    pub(crate) fn sha256_two(_: [&[u8; 52]; 2]) -> Option<[[u8; 32]; 2]> {
+        None
+    }
+    pub(crate) fn ige256_decrypt_sha256(_: &mut [u8], _: &[u8; 32], _: &[u8; 32], _: &[u8; 32]) -> Option<[u8; 32]> {
+        None
+    }
+}
+
 type AesBlock = Array<u8, U16>;
 
 /// Ciphers a [`Wiped`] may hold: plain bytes with no heap memory or handles.
@@ -149,12 +169,30 @@ impl BlockCipherDecClosure for IgeDecrypt<'_> {
     }
 }
 
-fn ige256_encrypt_slice(data: &mut [u8], cipher: &Wiped<Aes256Enc>, iv: &[u8]) {
-    cipher.encrypt_with_backend(IgeEncrypt { data, iv });
+fn ige256_encrypt_slice(data: &mut [u8], key: &[u8; 32], iv: &[u8; 32]) {
+    if !x86::ige256::<false>(data, key, iv) {
+        Wiped::<Aes256Enc>::new(key).encrypt_with_backend(IgeEncrypt { data, iv });
+    }
 }
 
-fn ige256_decrypt_slice(data: &mut [u8], cipher: &Wiped<Aes256Dec>, iv: &[u8]) {
-    cipher.decrypt_with_backend(IgeDecrypt { data, iv });
+fn ige256_decrypt_slice(data: &mut [u8], key: &[u8; 32], iv: &[u8; 32]) {
+    if !x86::ige256::<true>(data, key, iv) {
+        Wiped::<Aes256Dec>::new(key).decrypt_with_backend(IgeDecrypt { data, iv });
+    }
+}
+
+/// SHA-256 of `prefix || data`.
+fn sha256(prefix: &[u8; 32], data: &[u8]) -> [u8; 32] {
+    x86::sha256(prefix, data)
+        .unwrap_or_else(|| Sha256::new().chain_update(prefix).chain_update(data).finalize().into())
+}
+
+/// Decrypts `data` in place and returns the SHA-256 of `prefix || plaintext`.
+fn ige256_decrypt_sha256(data: &mut [u8], key: &[u8; 32], iv: &[u8; 32], prefix: &[u8; 32]) -> [u8; 32] {
+    x86::ige256_decrypt_sha256(data, key, iv, prefix).unwrap_or_else(|| {
+        ige256_decrypt_slice(data, key, iv);
+        sha256(prefix, data)
+    })
 }
 
 const KDF_A_LO: usize = 0;
@@ -162,22 +200,30 @@ const KDF_A_HI: usize = 36;
 const KDF_B_LO: usize = 40;
 const KDF_B_HI: usize = 76;
 const MSG_KEY_AUTH_LO: usize = 88;
-const MSG_KEY_AUTH_HI: usize = 120;
+
+/// Both hashes of the key derivation at once. None if the CPU gains nothing from it, or if
+/// `msg_key`, which Python passes unchecked, isn't 16 bytes.
+fn kdf_hashes(auth_a: &[u8], auth_b: &[u8], msg_key: &[u8]) -> Option<[[u8; 32]; 2]> {
+    if msg_key.len() != 16 {
+        return None;
+    }
+    let (mut a, mut b) = ([0; 52], [0; 52]);
+    a[..16].copy_from_slice(msg_key);
+    a[16..].copy_from_slice(auth_a);
+    b[..36].copy_from_slice(auth_b);
+    b[36..].copy_from_slice(msg_key);
+    x86::sha256_two([&a, &b])
+}
 
 #[inline(always)]
 fn kdf_inner(auth_key: &[u8], msg_key: &[u8], x: usize) -> ([u8; 32], [u8; 32]) {
-    let sha_a = {
-        let mut h = Sha256::new();
-        h.update(msg_key);
-        h.update(&auth_key[x + KDF_A_LO..x + KDF_A_HI]);
-        h.finalize()
-    };
-    let sha_b = {
-        let mut h = Sha256::new();
-        h.update(&auth_key[x + KDF_B_LO..x + KDF_B_HI]);
-        h.update(msg_key);
-        h.finalize()
-    };
+    let (auth_a, auth_b) = (&auth_key[x + KDF_A_LO..x + KDF_A_HI], &auth_key[x + KDF_B_LO..x + KDF_B_HI]);
+    let [sha_a, sha_b] = kdf_hashes(auth_a, auth_b, msg_key).unwrap_or_else(|| {
+        [
+            Sha256::new().chain_update(msg_key).chain_update(auth_a).finalize().into(),
+            Sha256::new().chain_update(auth_b).chain_update(msg_key).finalize().into(),
+        ]
+    });
 
     let mut aes_key = [0u8; 32];
     aes_key[..8].copy_from_slice(&sha_a[..8]);
@@ -307,23 +353,33 @@ fn pack_plain(out: &mut [u8], msg_id: i64, seq_no: i32, body: &[u8], salt: i64, 
     let _ = getrandom::getrandom(padding);
 }
 
+// https://core.telegram.org/mtproto/description
+// msg_key = SHA256(auth_key[88+x:88+x+32] + plaintext + padding)[8:24]
+// where x=0 for client->server (outgoing), x=8 for server->client (incoming)
+fn msg_key_prefix(auth_key: &[u8; 256], x: usize) -> &[u8; 32] {
+    auth_key[MSG_KEY_AUTH_LO + x..][..32].try_into().unwrap()
+}
+
+/// Encrypts `plain`, whole blocks, in place and returns its msg_key.
+fn seal(plain: &mut [u8], auth_key: &[u8; 256], x: usize) -> [u8; 16] {
+    let msg_key: [u8; 16] = sha256(msg_key_prefix(auth_key, x), plain)[8..24].try_into().unwrap();
+    let (aes_key, aes_iv) = kdf_inner(auth_key, &msg_key, x);
+    ige256_encrypt_slice(plain, &aes_key, &aes_iv);
+    msg_key
+}
+
+/// Decrypts `data`, whole blocks, in place; true if `msg_key` matches the plaintext.
+// https://core.telegram.org/mtproto/security_guidelines#checking-sha256-hash-value-of-msg-key
+// Note: the security guidelines page incorrectly omits the x offset (always shows 88:120)
+fn open(data: &mut [u8], auth_key: &[u8; 256], msg_key: &[u8; 16], x: usize) -> bool {
+    let (aes_key, aes_iv) = kdf_inner(auth_key, msg_key, x);
+    let digest = ige256_decrypt_sha256(data, &aes_key, &aes_iv, msg_key_prefix(auth_key, x));
+    digest[8..24] == *msg_key
+}
+
 /// Encrypts the plaintext written by `pack_plain` in place and fills in auth_key_id and msg_key.
 fn pack_seal(out: &mut [u8], auth_key: &[u8; 256], auth_key_id: &[u8; 8]) {
-    // https://core.telegram.org/mtproto/description
-    // msg_key = SHA256(auth_key[88+x:88+x+32] + plaintext)[8:24]
-    // x=0 for outgoing (client→server), so auth_key[88:120]
-    let msg_key_large = {
-        let mut h = Sha256::new();
-        h.update(&auth_key[MSG_KEY_AUTH_LO..MSG_KEY_AUTH_HI]);
-        h.update(&out[24..]);
-        h.finalize()
-    };
-    let msg_key: [u8; 16] = msg_key_large[8..24].try_into().unwrap();
-
-    let (aes_key, aes_iv) = kdf_inner(auth_key, &msg_key, 0);
-    let cipher = Wiped::<Aes256Enc>::new(&aes_key);
-    ige256_encrypt_slice(&mut out[24..], &cipher, &aes_iv);
-
+    let msg_key = seal(&mut out[24..], auth_key, 0);
     out[..8].copy_from_slice(auth_key_id);
     out[8..24].copy_from_slice(&msg_key);
 }
@@ -342,32 +398,7 @@ fn unpack_header(packed: &[u8], auth_key_id: &[u8]) -> Result<[u8; 16], Error> {
 /// Decrypts `dec` (everything after the outer header) in place and runs the MTProto checks.
 /// Returns msg_id, seq_no and the body length; the body is `dec[32..32 + length]`.
 fn unpack_open(dec: &mut [u8], msg_key: &[u8; 16], auth_key: &[u8; 256], session_id: &[u8], incoming: bool) -> Result<(i64, i32, usize), Error> {
-    let x: usize = if incoming { 8 } else { 0 };
-    let (aes_key, aes_iv) = kdf_inner(auth_key, msg_key, x);
-    let cipher = Wiped::<Aes256Dec>::new(&aes_key);
-    ige256_decrypt_slice(dec, &cipher, &aes_iv);
-
-    if dec.len() < 32 {
-        return Err(Error::MsgKeyMismatch);
-    }
-
-    // https://core.telegram.org/mtproto/description
-    // msg_key = SHA256(auth_key[88+x:88+x+32] + plaintext + padding)[8:24]
-    // where x=0 for client->server (outgoing), x=8 for server->client (incoming)
-    // https://core.telegram.org/mtproto/security_guidelines#checking-sha256-hash-value-of-msg-key
-    // Note: the security guidelines page incorrectly omits the x offset (always shows 88:120)
-    let (msg_key_lo, msg_key_hi) = if incoming {
-        (96usize, 128usize)
-    } else {
-        (88usize, 120usize)
-    };
-    let msg_key_check = {
-        let mut h = Sha256::new();
-        h.update(&auth_key[msg_key_lo..msg_key_hi]);
-        h.update(&*dec);
-        h.finalize()
-    };
-    if msg_key_check[8..24] != *msg_key {
+    if dec.len() < 32 || dec.len() % 16 != 0 || !open(dec, auth_key, msg_key, if incoming { 8 } else { 0 }) {
         return Err(Error::MsgKeyMismatch);
     }
 
@@ -436,7 +467,7 @@ pub fn ige256_encrypt(data: &mut [u8], key: &[u8; 32], iv: &[u8; 32]) -> Result<
     if data.len() % 16 != 0 {
         return Err(Error::NotBlockAligned);
     }
-    ige256_encrypt_slice(data, &Wiped::new(key), iv);
+    ige256_encrypt_slice(data, key, iv);
     Ok(())
 }
 
@@ -445,7 +476,7 @@ pub fn ige256_decrypt(data: &mut [u8], key: &[u8; 32], iv: &[u8; 32]) -> Result<
     if data.len() % 16 != 0 {
         return Err(Error::NotBlockAligned);
     }
-    ige256_decrypt_slice(data, &Wiped::new(key), iv);
+    ige256_decrypt_slice(data, key, iv);
     Ok(())
 }
 
@@ -542,6 +573,39 @@ impl Drop for Ctr256 {
 /// `outgoing` is true for client→server messages (x=0) and false for server→client (x=8).
 pub fn kdf(auth_key: &[u8; 256], msg_key: &[u8; 16], outgoing: bool) -> ([u8; 32], [u8; 32]) {
     kdf_inner(auth_key, msg_key, if outgoing { 0 } else { 8 })
+}
+
+/// Encrypts an MTProto 2.0 plaintext in place and returns its msg_key.
+///
+/// `plain` is everything after the 24-byte outer header, from the salt to the random padding, so a
+/// caller that already has a packet in a buffer needs no copy. Its length must be a multiple of 16.
+/// `outgoing` is as in [`kdf`].
+///
+/// ```
+/// let auth_key = [7; 256];
+/// let mut data = *b"salt, session, ids, body, random";
+/// let msg_key = warpcrypto::encrypt_in_place(&mut data, &auth_key, true)?;
+/// warpcrypto::decrypt_in_place(&mut data, &auth_key, &msg_key, true)?;
+/// assert_eq!(&data, b"salt, session, ids, body, random");
+/// # Ok::<(), warpcrypto::Error>(())
+/// ```
+pub fn encrypt_in_place(plain: &mut [u8], auth_key: &[u8; 256], outgoing: bool) -> Result<[u8; 16], Error> {
+    if plain.len() % 16 != 0 {
+        return Err(Error::NotBlockAligned);
+    }
+    Ok(seal(plain, auth_key, if outgoing { 0 } else { 8 }))
+}
+
+/// Decrypts what follows the 24-byte outer header in place and checks it against `msg_key`.
+///
+/// This is only the msg_key check: session_id, length and padding are still the caller's to check,
+/// or use [`unpack_message`]. After [`Error::MsgKeyMismatch`], `data` holds unusable bytes.
+/// `outgoing` is as in [`kdf`], so false for a message from the server.
+pub fn decrypt_in_place(data: &mut [u8], auth_key: &[u8; 256], msg_key: &[u8; 16], outgoing: bool) -> Result<(), Error> {
+    if data.len() % 16 != 0 {
+        return Err(Error::NotBlockAligned);
+    }
+    if open(data, auth_key, msg_key, if outgoing { 0 } else { 8 }) { Ok(()) } else { Err(Error::MsgKeyMismatch) }
 }
 
 /// Encrypts a client→server MTProto 2.0 message, ready to send.

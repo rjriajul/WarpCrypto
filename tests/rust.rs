@@ -156,6 +156,38 @@ fn pack_unpack_roundtrip() {
 }
 
 #[test]
+fn in_place_matches_each_step_alone() {
+    let ak = auth_key();
+    // Miri is slow and runs the software path, which has no special lengths
+    let sizes: Vec<usize> = if cfg!(miri) { vec![0, 1, 2, 5] } else { (0..70).chain([300, 1000]).collect() };
+    for blocks in sizes {
+        for (outgoing, x) in [(true, 0), (false, 8)] {
+            let plain: Vec<u8> = (0..16 * blocks).map(|i| (i * 31 + blocks) as u8).collect();
+            let digest = Sha256::new().chain_update(&ak[88 + x..120 + x]).chain_update(&plain).finalize();
+            let (key, iv) = warpcrypto::kdf(&ak, digest[8..24].try_into().unwrap(), outgoing);
+            let mut want = plain.clone();
+            warpcrypto::ige256_encrypt(&mut want, &key, &iv).unwrap();
+
+            let mut data = plain.clone();
+            let msg_key = warpcrypto::encrypt_in_place(&mut data, &ak, outgoing).unwrap();
+            assert_eq!(msg_key, digest[8..24], "{blocks} blocks");
+            assert!(data == want, "{blocks} blocks");
+            warpcrypto::decrypt_in_place(&mut data, &ak, &msg_key, outgoing).unwrap();
+            assert!(data == plain, "{blocks} blocks");
+
+            if blocks > 0 {
+                want[16 * blocks - 1] ^= 1;
+                let result = warpcrypto::decrypt_in_place(&mut want, &ak, &msg_key, outgoing);
+                assert_eq!(result, Err(Error::MsgKeyMismatch), "{blocks} blocks");
+            }
+        }
+    }
+    let mut partial = [0; 40];
+    assert_eq!(warpcrypto::encrypt_in_place(&mut partial, &ak, true), Err(Error::NotBlockAligned));
+    assert_eq!(warpcrypto::decrypt_in_place(&mut partial, &ak, &[0; 16], true), Err(Error::NotBlockAligned));
+}
+
+#[test]
 fn pack_padding_is_random() {
     let (ak, sid) = (auth_key(), range::<8>(100));
     let a = warpcrypto::pack_message(&ak, &AKID, &sid, 1, 2, 3, b"same");
