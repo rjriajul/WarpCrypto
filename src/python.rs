@@ -39,9 +39,8 @@ fn ige256_encrypt<'py>(py: Python<'py>, data: &[u8], key: &[u8], iv: &[u8]) -> P
     let key: [u8; 32] = key.try_into().unwrap();
     let iv: [u8; 32] = iv.try_into().unwrap();
     let buf = maybe_detach(py, buf.len(), move || {
-        let cipher = Wiped::new(&key);
         let mut buf = buf;
-        ige256_encrypt_slice(&mut buf, &cipher, &iv);
+        ige256_encrypt_slice(&mut buf, &key, &iv);
         buf
     });
     let out = PyBytes::new(py, &buf);
@@ -59,9 +58,8 @@ fn ige256_decrypt<'py>(py: Python<'py>, data: &[u8], key: &[u8], iv: &[u8]) -> P
     let key: [u8; 32] = key.try_into().unwrap();
     let iv: [u8; 32] = iv.try_into().unwrap();
     let buf = maybe_detach(py, buf.len(), move || {
-        let cipher = Wiped::new(&key);
         let mut buf = buf;
-        ige256_decrypt_slice(&mut buf, &cipher, &iv);
+        ige256_decrypt_slice(&mut buf, &key, &iv);
         buf
     });
     let out = PyBytes::new(py, &buf);

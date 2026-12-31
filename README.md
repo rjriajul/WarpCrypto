@@ -29,9 +29,13 @@ stream.apply_keystream(&mut data[..100]);
 stream.apply_keystream(&mut data[100..]);
 
 let (aes_key, aes_iv) = warpcrypto::kdf(&auth_key, &msg_key, true);
+
+// for a packet already in a buffer; the caller checks the rest of the plaintext
+let msg_key = warpcrypto::encrypt_in_place(&mut packet[24..], &auth_key, true)?;
+warpcrypto::decrypt_in_place(&mut reply[24..], &auth_key, &msg_key, false)?;
 ```
 
-AES uses the CPU's AES instructions when they are there (AES-NI on x86, the ARMv8 Cryptography Extensions on ARM), picked at runtime; no build flags needed.
+AES and SHA-256 use the CPU's own instructions when they are there (AES-NI, SHA or AVX2 on x86, the ARMv8 Cryptography Extensions on ARM), picked at runtime; no build flags needed.
 
 ## Features
 
@@ -40,7 +44,7 @@ AES uses the CPU's AES instructions when they are there (AES-NI on x86, the ARMv
 - **Zero-copy** IGE with block-aligned operations
 - **Block-based CTR** — processes 16-byte blocks with `chunks_exact_mut`, not byte-by-byte
 - **Proper state propagation** — IV and state bytearrays are mutated in-place matching tgcrypto exactly
-- **Memory safe** — safe Rust except two small `unsafe` blocks that zero AES key schedules, checked with Miri in CI
+- **Memory safe** — safe Rust except the x86 CPU instructions in `src/x86.rs` and small `unsafe` blocks that zero keys; those outside that file are checked with Miri in CI
 - **Zero compiler warnings**
 
 ## Requirements
